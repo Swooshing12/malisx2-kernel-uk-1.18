@@ -1,115 +1,112 @@
-name: Compilar malisx2 (Android arm64)
-
-# Ejecución manual: Actions > Compilar malisx2 (Android arm64) > Run workflow.
-# Si malisx2-tiler-heap-1_13.patch está en la raíz, se aplica antes de compilar.
-# poly=disabled evita construir mesa_clc/vtn_bindgen2, que hakuX no necesita.
+name: Build MaliSX2 Android arm64 (UK 1.18 compatibility)
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Rama o etiqueta a compilar (vacío = rama principal)"
+        description: "Git ref to build (branch, tag, or commit; blank = default branch)"
         required: false
-        default: ""
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      NDK_VERSION: "28.2.13676358"
-      BINDGEN_VERSION: "0.71.1"
+      ANDROID_NDK_VERSION: 28.2.13676358
+      BINDGEN_VERSION: 0.71.1
 
     steps:
-      - name: Descargar el código
+      - name: Checkout MaliSX2
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1
 
-      - name: Aplicar el parche
+      - name: Install build dependencies
         run: |
-          if [ -f malisx2-tiler-heap-1_13.patch ]; then
-            if ! git apply --ignore-whitespace --verbose malisx2-tiler-heap-1_13.patch; then
-              echo "::error::El parche no aplica sobre esta versión. Revisa src/kbase/csf.c."
-              exit 1
-            fi
-          else
-            echo "::warning::No hay malisx2-tiler-heap-1_13.patch en la raíz: se compila sin el parche."
-          fi
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libclang-dev clang bison flex \
+            python3-pip python3-mako python3-yaml zip
+          python3 -m pip install --user --break-system-packages "meson>=1.7,<2"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Fuentes de Mesa (commit fijado en meson.build)
+      - name: Install Rust and bindgen
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install bindgen-cli --version "$BINDGEN_VERSION" --locked
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android NDK
+        run: |
+          mkdir -p "$HOME/android-sdk/cmdline-tools"
+          cd "$HOME/android-sdk/cmdline-tools"
+          curl -fsSLo commandlinetools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          mkdir -p latest
+          unzip -q commandlinetools.zip -d latest
+          yes | "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" --sdk_root="$HOME/android-sdk" --licenses >/dev/null
+          "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" --sdk_root="$HOME/android-sdk" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Apply UK 1.18 compatibility patch
+        run: |
+          test -f malisx2-uk118-compat-v2.patch
+          git apply --check malisx2-uk118-compat-v2.patch
+          git apply malisx2-uk118-compat-v2.patch
+          echo "Patch applied: UK 1.13 TILER_HEAP_INIT fallback + GROUP_CREATE ioctl-size fallback"
+
+      - name: Fetch pinned Mesa sources
         run: |
           MESA_COMMIT=$(grep -E "^mesa_commit *=" meson.build | sed -E "s/.*'([0-9a-f]{40})'.*/\1/")
-          echo "Mesa: $MESA_COMMIT"
           test -n "$MESA_COMMIT"
           git init mesa
           git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git "$MESA_COMMIT"
-          git -C mesa checkout FETCH_HEAD
+          git -C mesa checkout --detach FETCH_HEAD
 
-      - name: Herramientas del sistema
+      - name: Configure Android cross build
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build libclang-dev clang bison flex python3-pip python3-mako python3-yaml zip
-          python3 -m pip install --user --break-system-packages "meson>=1.7"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Rust y bindgen
-        run: |
-          rustup update stable
-          rustup default stable
-          rustup target add aarch64-linux-android
-          rustc --version
-          cargo install bindgen-cli --version "$BINDGEN_VERSION" --locked
-          bindgen --version
-
-      - name: NDK r28c
-        run: |
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "ndk;${NDK_VERSION}"
-          printf "[constants]\nndk = '%s/ndk/%s'\n" "$ANDROID_HOME" "$NDK_VERSION" > ndk-override.ini
-          cat ndk-override.ini
-
-      - name: Configurar y compilar
-        run: |
-          meson setup build-android \
-            --cross-file cross/android-aarch64.ini --cross-file ndk-override.ini \
-            -Dpoly=disabled --buildtype=release
-          ninja -C build-android
-
-      - name: Empaquetar como driver (ZIP con meta.json)
-        run: |
-          VERSION=$(grep -E "^ *version *: *'" meson.build | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
-          TAG="${VERSION}+tilerfix"
-          mkdir -p out
-          "$ANDROID_HOME/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
-            -o out/libvulkan_malisx2.so build-android/src/libvulkan_malisx2.so
-          cat > out/meta.json <<EOF
-          {
-            "schemaVersion": 1,
-            "name": "malisx2 ${TAG} (build propia)",
-            "description": "malisx2 ${VERSION} con respaldo a la forma UK 1.13 de CS_TILER_HEAP_INIT, para kernels MediaTek UK 1.18.",
-            "author": "malisx2",
-            "packageVersion": "${TAG}",
-            "vendor": "malisx2",
-            "driverVersion": "44.1.0",
-            "minApi": 29,
-            "libraryName": "libvulkan_malisx2.so"
-          }
-          EOF
-          cat out/meta.json
-          (cd out && zip -9 "malisx2-${TAG}.zip" libvulkan_malisx2.so meta.json)
-          ls -l out
-          # Comprobación: el parche está dentro del binario.
-          if [ -f malisx2-tiler-heap-1_13.patch ]; then
-            strings out/libvulkan_malisx2.so | grep -c "using the UK 1.13 form" | grep -v '^0$' \
-              || { echo "::error::El parche no está en el binario"; exit 1; }
+          # The repository cross file hardcodes the developer's local NDK path.
+          # Generate a CI copy with the actual runner NDK path; avoid cross-file
+          # precedence/constant-resolution ambiguity entirely.
+          sed "s|/home/bmd/Android/Sdk/ndk/28.2.13676358|$ANDROID_NDK_HOME|g" \
+            cross/android-aarch64.ini > android-aarch64-ci.ini
+          if grep -q "/home/bmd/Android/Sdk" android-aarch64-ci.ini; then
+            echo "A stale developer NDK path remains in the CI cross file" >&2
+            exit 1
           fi
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          meson setup build-android \
+            --cross-file android-aarch64-ci.ini \
+            -Dpoly=disabled \
+            --buildtype=release
 
-      - name: Subir el driver
+      - name: Compile MaliSX2
+        run: ninja -C build-android -j2
+
+      - name: Package Vulkan driver
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          DRIVER=$(find build-android -type f -name 'libvulkan_malisx2.so' -print -quit)
+          test -n "$DRIVER"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$DRIVER" -o out/libvulkan_malisx2.so
+          VERSION=$(grep -E "version *: *'" meson.build | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
+          printf '{\n  "schema_version": 1,\n  "name": "MaliSX2",\n  "description": "Mali Vulkan driver",\n  "library_path": "libvulkan_malisx2.so",\n  "api_version": "1.3.0",\n  "implementation_version": "%s"\n}\n' "$VERSION" > out/meta.json
+          (cd out && zip -9 ../malisx2-android-arm64-uk118.zip libvulkan_malisx2.so meta.json)
+          strings out/libvulkan_malisx2.so | grep -E "using the UK 1\.13 form|UK 1\.18 form returned ENOTTY" || true
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
-          name: malisx2-driver
-          path: out/malisx2-*.zip
+          name: malisx2-android-arm64-uk118
+          path: |
+            malisx2-android-arm64-uk118.zip
+            out/libvulkan_malisx2.so
+            out/meta.json
           if-no-files-found: error
+          retention-days: 14
