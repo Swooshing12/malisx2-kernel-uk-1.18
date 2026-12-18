@@ -1,3 +1,4 @@
+
 name: Build MaliSX2 Android arm64 (UK 1.18 compatibility)
 
 on:
@@ -15,6 +16,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+
     env:
       ANDROID_NDK_VERSION: 28.2.13676358
       BINDGEN_VERSION: 0.71.1
@@ -28,85 +30,254 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ninja-build libclang-dev clang bison flex \
-            python3-pip python3-mako python3-yaml zip
-          python3 -m pip install --user --break-system-packages "meson>=1.7,<2"
+          sudo apt-get install -y \
+            ninja-build \
+            libclang-dev \
+            clang \
+            bison \
+            flex \
+            python3-pip \
+            python3-mako \
+            python3-yaml \
+            zip \
+            unzip
+
+          python3 -m pip install --user --break-system-packages \
+            "meson>=1.7,<2"
+
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust and bindgen
         run: |
+          set -euo pipefail
+
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-linux-android
-          cargo install bindgen-cli --version "$BINDGEN_VERSION" --locked
+
+          cargo install bindgen-cli \
+            --version "$BINDGEN_VERSION" \
+            --locked
+
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install Android NDK
         run: |
+          set -euo pipefail
+
           mkdir -p "$HOME/android-sdk/cmdline-tools"
           cd "$HOME/android-sdk/cmdline-tools"
-          curl -fsSLo commandlinetools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+
+          curl -fsSLo commandlinetools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+
           mkdir -p latest
           unzip -q commandlinetools.zip -d latest
-          yes | "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" --sdk_root="$HOME/android-sdk" --licenses >/dev/null
-          "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" --sdk_root="$HOME/android-sdk" "ndk;$ANDROID_NDK_VERSION"
-          echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+          yes | "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" \
+            --sdk_root="$HOME/android-sdk" --licenses >/dev/null
+
+          "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" \
+            --sdk_root="$HOME/android-sdk" \
+            "ndk;$ANDROID_NDK_VERSION"
+
+          echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/$ANDROID_NDK_VERSION" \
+            >> "$GITHUB_ENV"
 
       - name: Apply UK 1.18 compatibility patch
         run: |
-          test -f malisx2-uk118-compat-v2.patch
-          git apply --check malisx2-uk118-compat-v2.patch
-          git apply malisx2-uk118-compat-v2.patch
-          echo "Patch applied: UK 1.13 TILER_HEAP_INIT fallback + GROUP_CREATE ioctl-size fallback"
+          set -euo pipefail
+
+          PATCH="malisx2-uk118-compat-v2.patch"
+
+          if [ ! -f "$PATCH" ]; then
+            echo "ERROR: Missing patch: $PATCH"
+            exit 1
+          fi
+
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+
+          echo "UK 1.18 compatibility patch applied successfully."
 
       - name: Fetch pinned Mesa sources
         run: |
-          MESA_COMMIT=$(grep -E "^mesa_commit *=" meson.build | sed -E "s/.*'([0-9a-f]{40})'.*/\1/")
-          test -n "$MESA_COMMIT"
+          set -euo pipefail
+
+          MESA_COMMIT=$(grep -E "^mesa_commit *=" meson.build \
+            | sed -E "s/.*'([0-9a-f]{40})'.*/\1/")
+
+          if [ -z "$MESA_COMMIT" ]; then
+            echo "ERROR: Could not determine Mesa commit."
+            exit 1
+          fi
+
           git init mesa
-          git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git "$MESA_COMMIT"
+
+          git -C mesa fetch --depth 1 \
+            https://github.com/bmdhacks/armsx2-turnip.git \
+            "$MESA_COMMIT"
+
           git -C mesa checkout --detach FETCH_HEAD
 
       - name: Configure Android cross build
         run: |
-          # The repository cross file hardcodes the developer's local NDK path.
-          # Generate a CI copy with the actual runner NDK path; avoid cross-file
-          # precedence/constant-resolution ambiguity entirely.
+          set -euo pipefail
+
+          CROSS_FILE="cross/android-aarch64.ini"
+          CI_CROSS_FILE="android-aarch64-ci.ini"
+
+          # Replace the developer's local NDK path with the GitHub runner path.
           sed "s|/home/bmd/Android/Sdk/ndk/28.2.13676358|$ANDROID_NDK_HOME|g" \
-            cross/android-aarch64.ini > android-aarch64-ci.ini
-          if grep -q "/home/bmd/Android/Sdk" android-aarch64-ci.ini; then
-            echo "A stale developer NDK path remains in the CI cross file" >&2
+            "$CROSS_FILE" > "$CI_CROSS_FILE"
+
+          if grep -q "/home/bmd/Android/Sdk" "$CI_CROSS_FILE"; then
+            echo "ERROR: A stale developer NDK path remains."
             exit 1
           fi
-          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+
+          CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+
+          if [ ! -x "$CLANG" ]; then
+            echo "ERROR: Android ARM64 compiler not found."
+            exit 1
+          fi
+
           meson setup build-android \
-            --cross-file android-aarch64-ci.ini \
+            --cross-file "$CI_CROSS_FILE" \
             -Dpoly=disabled \
             --buildtype=release
 
       - name: Compile MaliSX2
-        run: ninja -C build-android -j2
+        run: |
+          set -euo pipefail
+          ninja -C build-android -j2
 
       - name: Package Vulkan driver
         run: |
           set -euo pipefail
+
           mkdir -p out
-          DRIVER=$(find build-android -type f -name 'libvulkan_malisx2.so' -print -quit)
-          test -n "$DRIVER"
-          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$DRIVER" -o out/libvulkan_malisx2.so
-          VERSION=$(grep -E "version *: *'" meson.build | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
-          printf '{\n  "schema_version": 1,\n  "name": "MaliSX2",\n  "description": "Mali Vulkan driver",\n  "library_path": "libvulkan_malisx2.so",\n  "api_version": "1.3.0",\n  "implementation_version": "%s"\n}\n' "$VERSION" > out/meta.json
-          (cd out && zip -9 ../malisx2-android-arm64-uk118.zip libvulkan_malisx2.so meta.json)
-          strings out/libvulkan_malisx2.so | grep -E "using the UK 1\.13 form|UK 1\.18 form returned ENOTTY" || true
+
+          DRIVER=$(find build-android -type f \
+            -name 'libvulkan_malisx2.so' -print -quit)
+
+          if [ -z "$DRIVER" ]; then
+            echo "ERROR: libvulkan_malisx2.so was not generated."
+            exit 1
+          fi
+
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            --strip-unneeded "$DRIVER" \
+            -o out/libvulkan_malisx2.so
+
+          VERSION=$(grep -E "version *: *'" meson.build \
+            | head -1 \
+            | sed -E "s/.*'([^']+)'.*/\1/")
+
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Could not determine MaliSX2 version."
+            exit 1
+          fi
+
+          # hakuX-compatible driver metadata.
+          cat > out/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "MaliSX2",
+            "description": "Mali Vulkan driver with UK 1.18 compatibility",
+            "author": "MaliSX2 contributors",
+            "vendor": "Mesa",
+            "driverVersion": "$VERSION",
+            "packageVersion": "${VERSION}-uk118",
+            "minApi": 29,
+            "libraryName": "libvulkan_malisx2.so"
+          }
+          EOF
+
+          # Create the actual installable driver ZIP.
+          # Its root contains only the manifest and shared library.
+          (
+            cd out
+            zip -9 ../malisx2-android-arm64-uk118.zip \
+              libvulkan_malisx2.so \
+              meta.json
+          )
+
+          # Verify the inner ZIP structure.
+          unzip -Z1 malisx2-android-arm64-uk118.zip \
+            | sort > zip-contents.txt
+
+          printf '%s\n' \
+            "libvulkan_malisx2.so" \
+            "meta.json" \
+            | sort > expected-contents.txt
+
+          diff -u expected-contents.txt zip-contents.txt
+
+          # Verify manifest and library.
+          python3 - <<'PY'
+          import json
+          import zipfile
+
+          package = "malisx2-android-arm64-uk118.zip"
+
+          with zipfile.ZipFile(package) as z:
+              names = sorted(z.namelist())
+
+              assert names == [
+                  "libvulkan_malisx2.so",
+                  "meta.json"
+              ], f"Unexpected ZIP contents: {names}"
+
+              metadata = json.loads(z.read("meta.json"))
+
+              assert metadata.get("libraryName") == "libvulkan_malisx2.so"
+              assert metadata.get("minApi") == 29
+              assert "libvulkan_malisx2.so" in names
+
+              library = z.read("libvulkan_malisx2.so")
+              assert len(library) > 0
+
+          print("Driver package validation successful.")
+          print("Manifest: valid")
+          print("Library: present")
+          print("ZIP structure: valid")
+          PY
+
+          echo "Checking compatibility strings:"
+          strings out/libvulkan_malisx2.so | grep -E \
+            "using the UK 1\.13 form|UK 1\.18 form returned ENOTTY" || true
+
+      - name: Create outer download package
+        run: |
+          set -euo pipefail
+
+          mkdir -p release
+
+          # The outer ZIP contains ONLY the installable driver ZIP.
+          cp malisx2-android-arm64-uk118.zip release/
+
+          (
+            cd release
+            zip -9 ../malisx2-android-arm64-uk118-download.zip \
+              malisx2-android-arm64-uk118.zip
+          )
+
+          # Verify the outer ZIP contains exactly one file.
+          unzip -Z1 malisx2-android-arm64-uk118-download.zip \
+            | grep -Fx "malisx2-android-arm64-uk118.zip"
+
+          test "$(unzip -Z1 malisx2-android-arm64-uk118-download.zip | wc -l)" -eq 1
+
+          echo "Outer download package validation successful."
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
           name: malisx2-android-arm64-uk118
-          path: |
-            malisx2-android-arm64-uk118.zip
-            out/libvulkan_malisx2.so
-            out/meta.json
+          path: malisx2-android-arm64-uk118-download.zip
           if-no-files-found: error
           retention-days: 14
