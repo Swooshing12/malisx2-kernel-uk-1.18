@@ -74,7 +74,7 @@ jobs:
       - name: Configurar y compilar
         run: |
           meson setup build-android \
-            --cross-file ndk-override.ini --cross-file cross/android-aarch64.ini \
+            --cross-file cross/android-aarch64.ini --cross-file ndk-override.ini \
             -Dpoly=disabled --buildtype=release
           ninja -C build-android
 
