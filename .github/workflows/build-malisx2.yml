@@ -1,16 +1,14 @@
 name: Compilar malisx2 (Android arm64)
 
-# Se lanza a mano: pestaña Actions > "Compilar malisx2 (Android arm64)" > Run workflow.
-# Pasos tomados del README del proyecto (seccion Building) y de cross/android-aarch64.ini.
-# Si malisx2-tiler-heap-1_13.patch esta en la raiz del repo, se aplica antes de compilar.
-# Se compila sin geometry/tessellation (poly=disabled): hakuX no los necesita y
-# evita construir las herramientas mesa_clc/vtn_bindgen2 (LLVM + SPIRV).
+# Ejecución manual: Actions > Compilar malisx2 (Android arm64) > Run workflow.
+# Si malisx2-tiler-heap-1_13.patch está en la raíz, se aplica antes de compilar.
+# poly=disabled evita construir mesa_clc/vtn_bindgen2, que hakuX no necesita.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Rama o etiqueta a compilar (vacio = la rama principal)"
+        description: "Rama o etiqueta a compilar (vacío = rama principal)"
         required: false
         default: ""
 
@@ -21,9 +19,10 @@ jobs:
     env:
       NDK_VERSION: "28.2.13676358"
       BINDGEN_VERSION: "0.71.1"
+
     steps:
-      - name: Descargar el codigo
-        uses: actions/checkout@v4
+      - name: Descargar el código
+        uses: actions/checkout@v6
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1
@@ -32,11 +31,11 @@ jobs:
         run: |
           if [ -f malisx2-tiler-heap-1_13.patch ]; then
             if ! git apply --ignore-whitespace --verbose malisx2-tiler-heap-1_13.patch; then
-              echo "::error::El parche no aplica sobre esta version. Pasale a Claude el src/kbase/csf.c actual."
+              echo "::error::El parche no aplica sobre esta versión. Revisa src/kbase/csf.c."
               exit 1
             fi
           else
-            echo "::warning::No hay malisx2-tiler-heap-1_13.patch en la raiz: se compila sin el parche."
+            echo "::warning::No hay malisx2-tiler-heap-1_13.patch en la raíz: se compila sin el parche."
           fi
 
       - name: Fuentes de Mesa (commit fijado en meson.build)
@@ -79,7 +78,7 @@ jobs:
             -Dpoly=disabled --buildtype=release
           ninja -C build-android
 
-      - name: Empaquetar como driver (zip con meta.json)
+      - name: Empaquetar como driver (ZIP con meta.json)
         run: |
           VERSION=$(grep -E "^ *version *: *'" meson.build | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
           TAG="${VERSION}+tilerfix"
@@ -102,14 +101,14 @@ jobs:
           cat out/meta.json
           (cd out && zip -9 "malisx2-${TAG}.zip" libvulkan_malisx2.so meta.json)
           ls -l out
-          # comprobacion: el parche esta dentro del binario
+          # Comprobación: el parche está dentro del binario.
           if [ -f malisx2-tiler-heap-1_13.patch ]; then
             strings out/libvulkan_malisx2.so | grep -c "using the UK 1.13 form" | grep -v '^0$' \
-              || { echo "::error::El parche no esta en el binario"; exit 1; }
+              || { echo "::error::El parche no está en el binario"; exit 1; }
           fi
 
       - name: Subir el driver
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: malisx2-driver
           path: out/malisx2-*.zip
