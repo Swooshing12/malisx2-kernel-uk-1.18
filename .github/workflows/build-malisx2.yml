@@ -63,6 +63,7 @@ jobs:
 
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      
       - name: Install Android NDK
         run: |
           set -euo pipefail
@@ -76,15 +77,27 @@ jobs:
           mkdir -p latest
           unzip -q commandlinetools.zip -d latest
 
-          yes | "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" \
-            --sdk_root="$HOME/android-sdk" --licenses >/dev/null
+          SDKMANAGER="$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager"
 
-          "$HOME/android-sdk/cmdline-tools/latest/cmdline-tools/bin/sdkmanager" \
+          # Accept Android SDK licenses without causing a broken pipe.
+          set +o pipefail
+          yes | "$SDKMANAGER" \
+            --sdk_root="$HOME/android-sdk" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -o pipefail
+
+          if [ "$LICENSE_STATUS" -ne 0 ]; then
+            echo "ERROR: Android SDK licenses could not be accepted."
+            exit 1
+          fi
+
+          "$SDKMANAGER" \
             --sdk_root="$HOME/android-sdk" \
             "ndk;$ANDROID_NDK_VERSION"
 
           echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/$ANDROID_NDK_VERSION" \
             >> "$GITHUB_ENV"
+
 
       - name: Apply UK 1.18 compatibility patch
         run: |
