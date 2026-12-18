@@ -1,0 +1,129 @@
+diff -ruN a/src/kbase/csf.c b/src/kbase/csf.c
+--- a/src/kbase/csf.c	2026-12-17 21:31:59.736166583 +0000
++++ b/src/kbase/csf.c	2026-12-17 21:32:16.607542549 +0000
+@@ -240,24 +240,56 @@
+                            const struct mali_kbase_tiler_heap_info *info,
+                            uint64_t *heap_ctx_va, uint64_t *first_chunk_va)
+ {
+-   union kb_ioctl_cs_tiler_heap_init hi;
+-   memset(&hi, 0, sizeof(hi));
+-   hi.in.chunk_size = info->chunk_size;
+-   hi.in.initial_chunks = info->initial_chunks;
+-   hi.in.max_chunks = info->max_chunks;
+-   hi.in.target_in_flight = info->target_in_flight;
+-   hi.in.group_id = info->group_id;
+-   hi.in.buf_desc_va = info->buf_desc_va;
+-   long ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
+-   if (ret < 0) {
+-      KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",
+-             info->initial_chunks, info->chunk_size, info->max_chunks,
+-             strerror((int)-ret));
+-      return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);
++   long ret = -ENOTTY;
++   if (!__atomic_load_n(&kb->csf_tiler_heap_1_13, __ATOMIC_RELAXED)) {
++      union kb_ioctl_cs_tiler_heap_init hi;
++      memset(&hi, 0, sizeof(hi));
++      hi.in.chunk_size = info->chunk_size;
++      hi.in.initial_chunks = info->initial_chunks;
++      hi.in.max_chunks = info->max_chunks;
++      hi.in.target_in_flight = info->target_in_flight;
++      hi.in.group_id = info->group_id;
++      hi.in.buf_desc_va = info->buf_desc_va;
++      ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
++      if (ret >= 0) {
++         *heap_ctx_va = hi.out.gpu_heap_va;
++         *first_chunk_va = hi.out.first_chunk_va;
++         return MALI_KBASE_SUCCESS;
++      }
+    }
+-   *heap_ctx_va = hi.out.gpu_heap_va;
+-   *first_chunk_va = hi.out.first_chunk_va;
+-   return MALI_KBASE_SUCCESS;
++
++   /* ENOTTY: the kernel has no ioctl of that size, which is how a kernel
++    * with the UK <= 1.13 form answers whatever minor it reports. Try that
++    * form, and keep using it once it works. It cannot pass the buffer
++    * descriptor address. */
++   if (ret == -ENOTTY) {
++      union kb_ioctl_cs_tiler_heap_init_1_13 old;
++      memset(&old, 0, sizeof(old));
++      old.in.chunk_size = info->chunk_size;
++      old.in.initial_chunks = info->initial_chunks;
++      old.in.max_chunks = info->max_chunks;
++      old.in.target_in_flight = info->target_in_flight;
++      old.in.group_id = info->group_id;
++      long ret_old = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT_1_13, &old);
++      if (ret_old >= 0) {
++         if (!__atomic_exchange_n(&kb->csf_tiler_heap_1_13, true, __ATOMIC_RELAXED))
++            KB_LOG(kb, "CS_TILER_HEAP_INIT: the kernel does not take the UK 1.14 form "
++                       "(UK %u.%u); using the UK 1.13 form from now on",
++                   (unsigned)kb->uk_major, (unsigned)kb->uk_minor);
++         *heap_ctx_va = old.out.gpu_heap_va;
++         *first_chunk_va = old.out.first_chunk_va;
++         return MALI_KBASE_SUCCESS;
++      }
++      /* Neither form: report the older form's error unless it was ENOTTY
++       * again, which says nothing more than the first one did. */
++      if (ret_old != -ENOTTY)
++         ret = ret_old;
++   }
++
++   KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",
++          info->initial_chunks, info->chunk_size, info->max_chunks,
++          strerror((int)-ret));
++   return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);
+ }
+ 
+ void
+diff -ruN a/src/kbase/kbase.h b/src/kbase/kbase.h
+--- a/src/kbase/kbase.h	2026-12-17 21:31:59.736272630 +0000
++++ b/src/kbase/kbase.h	2026-12-17 21:32:16.607264539 +0000
+@@ -299,6 +299,11 @@
+     * allocations go through the plain MEM_ALLOC. Set by the first
+     * allocation that finds out; read and written with relaxed atomics. */
+    bool csf_no_mem_alloc_ex;
++   /* Command stream only: the kernel answered the UK >= 1.14 form of
++    * CS_TILER_HEAP_INIT with ENOTTY and took the UK <= 1.13 form (no buffer
++    * descriptor address), so heaps are created with that form. Set by the
++    * first heap that finds out; relaxed atomics. */
++   bool csf_tiler_heap_1_13;
+    /* SET_FLAGS succeeded: the kernel context exists. */
+    bool context_created;
+    /* mali_kbase_abandon was called. */
+diff -ruN a/src/kbase/uapi.h b/src/kbase/uapi.h
+--- a/src/kbase/uapi.h	2026-12-17 21:31:59.736381112 +0000
++++ b/src/kbase/uapi.h	2026-12-17 21:32:16.606788972 +0000
+@@ -291,6 +291,24 @@
+    } out;
+ };
+ 
++/* UK <= 1.13 form, without the buffer descriptor address. Some MediaTek
++ * kernels (the Dimensity 8100, MT6895) report UK 1.18 but only take this
++ * one: the 24-byte form above gets ENOTTY, as the size is part of the
++ * ioctl number. */
++union kb_ioctl_cs_tiler_heap_init_1_13 {
++   struct {
++      uint32_t chunk_size;
++      uint32_t initial_chunks;
++      uint32_t max_chunks;
++      uint16_t target_in_flight;
++      uint16_t group_id;
++   } in;
++   struct {
++      uint64_t gpu_heap_va;
++      uint64_t first_chunk_va;
++   } out;
++};
++
+ struct kb_ioctl_cs_tiler_heap_term {
+    uint64_t gpu_heap_va;
+ };
+@@ -405,6 +423,8 @@
+    _IOW(KB_IOCTL_TYPE, 43, struct kb_ioctl_cs_queue_group_term)
+ #define KB_IOCTL_CS_EVENT_SIGNAL    _IO(KB_IOCTL_TYPE, 44)
+ #define KB_IOCTL_CS_TILER_HEAP_INIT _IOWR(KB_IOCTL_TYPE, 48, union kb_ioctl_cs_tiler_heap_init)
++#define KB_IOCTL_CS_TILER_HEAP_INIT_1_13 \
++   _IOWR(KB_IOCTL_TYPE, 48, union kb_ioctl_cs_tiler_heap_init_1_13)
+ #define KB_IOCTL_CS_TILER_HEAP_TERM _IOW(KB_IOCTL_TYPE, 49, struct kb_ioctl_cs_tiler_heap_term)
+ #define KB_IOCTL_CS_CPU_QUEUE_DUMP  _IOW(KB_IOCTL_TYPE, 53, struct kb_ioctl_cs_cpu_queue_info)
+ #define KB_IOCTL_CS_QUEUE_GROUP_CREATE \
