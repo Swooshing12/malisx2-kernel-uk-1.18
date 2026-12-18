@@ -1,0 +1,163 @@
+diff -ruN a/src/kbase/csf.c b/src/kbase/csf.c
+--- a/src/kbase/csf.c	2026-12-18 05:19:35.295027849 +0000
++++ b/src/kbase/csf.c	2026-12-18 05:22:36.076661442 +0000
+@@ -52,19 +52,34 @@
+    gc.in.fragment_max = 64;
+    gc.in.compute_max = 64;
+ 
+-   long ret;
+-   if (kb->uk_minor < KB_UK_GROUP_CREATE_112_MINOR) {
+-      /* The 1.18 form is the first 40 bytes of the current one. */
++   long ret = -ENOTTY;
++   /* UK 1.18 normally uses the 40-byte request. Some vendor kernels report
++    * UK 1.18 but implement the 112-byte request instead; probe the other
++    * ioctl size only when the advertised form is rejected with ENOTTY. */
++   if (kb->uk_minor < KB_UK_GROUP_CREATE_112_MINOR &&
++       !__atomic_load_n(&kb->csf_group_create_112, __ATOMIC_RELAXED)) {
+       union kb_ioctl_cs_queue_group_create_1_18 old;
++      memset(&old, 0, sizeof(old));
+       memcpy(&old, &gc, sizeof(old));
+       ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &old);
+-      memcpy(&gc.out, &old.out, sizeof(old.out));
++      if (ret >= 0) {
++         memcpy(&gc.out, &old.out, sizeof(old.out));
++      } else if (ret == -ENOTTY) {
++         ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE, &gc);
++         if (ret >= 0) {
++            if (!__atomic_exchange_n(&kb->csf_group_create_112, true, __ATOMIC_RELAXED))
++               KB_LOG(kb, "CS_QUEUE_GROUP_CREATE: UK 1.18 form returned ENOTTY; "
++                          "the UK 1.19+ 112-byte form works, keeping it from now on");
++         }
++      }
+    } else {
+       ret = kb_ioctl(kb, KB_IOCTL_CS_QUEUE_GROUP_CREATE, &gc);
+    }
++
+    if (ret < 0) {
+-      KB_LOG(kb, "CS_QUEUE_GROUP_CREATE (UK 1.%u form, %u CSs, priority %u) failed: %s",
+-             kb->uk_minor, info->cs_count, info->priority, strerror((int)-ret));
++      KB_LOG(kb, "CS_QUEUE_GROUP_CREATE (UK %u.%u, %u CSs, priority %u) failed: %s",
++             (unsigned)kb->uk_major, (unsigned)kb->uk_minor,
++             info->cs_count, info->priority, strerror((int)-ret));
+       return kb_result_from_errno((int)-ret, KB_ERRNO_GENERIC);
+    }
+    *handle = gc.out.group_handle;
+@@ -240,24 +255,51 @@
+                            const struct mali_kbase_tiler_heap_info *info,
+                            uint64_t *heap_ctx_va, uint64_t *first_chunk_va)
+ {
+-   union kb_ioctl_cs_tiler_heap_init hi;
+-   memset(&hi, 0, sizeof(hi));
+-   hi.in.chunk_size = info->chunk_size;
+-   hi.in.initial_chunks = info->initial_chunks;
+-   hi.in.max_chunks = info->max_chunks;
+-   hi.in.target_in_flight = info->target_in_flight;
+-   hi.in.group_id = info->group_id;
+-   hi.in.buf_desc_va = info->buf_desc_va;
+-   long ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
+-   if (ret < 0) {
+-      KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",
+-             info->initial_chunks, info->chunk_size, info->max_chunks,
+-             strerror((int)-ret));
+-      return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);
++   long ret = -ENOTTY;
++   if (!__atomic_load_n(&kb->csf_tiler_heap_1_13, __ATOMIC_RELAXED)) {
++      union kb_ioctl_cs_tiler_heap_init hi;
++      memset(&hi, 0, sizeof(hi));
++      hi.in.chunk_size = info->chunk_size;
++      hi.in.initial_chunks = info->initial_chunks;
++      hi.in.max_chunks = info->max_chunks;
++      hi.in.target_in_flight = info->target_in_flight;
++      hi.in.group_id = info->group_id;
++      hi.in.buf_desc_va = info->buf_desc_va;
++      ret = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT, &hi);
++      if (ret >= 0) {
++         *heap_ctx_va = hi.out.gpu_heap_va;
++         *first_chunk_va = hi.out.first_chunk_va;
++         return MALI_KBASE_SUCCESS;
++      }
+    }
+-   *heap_ctx_va = hi.out.gpu_heap_va;
+-   *first_chunk_va = hi.out.first_chunk_va;
+-   return MALI_KBASE_SUCCESS;
++
++   /* ENOTTY: try the UK <= 1.13 form and remember it if accepted. */
++   if (ret == -ENOTTY) {
++      union kb_ioctl_cs_tiler_heap_init_1_13 old;
++      memset(&old, 0, sizeof(old));
++      old.in.chunk_size = info->chunk_size;
++      old.in.initial_chunks = info->initial_chunks;
++      old.in.max_chunks = info->max_chunks;
++      old.in.target_in_flight = info->target_in_flight;
++      old.in.group_id = info->group_id;
++      long ret_old = kb_ioctl(kb, KB_IOCTL_CS_TILER_HEAP_INIT_1_13, &old);
++      if (ret_old >= 0) {
++         if (!__atomic_exchange_n(&kb->csf_tiler_heap_1_13, true, __ATOMIC_RELAXED))
++            KB_LOG(kb, "CS_TILER_HEAP_INIT: the kernel does not take the UK 1.14 form "
++                       "(UK %u.%u); using the UK 1.13 form from now on",
++                   (unsigned)kb->uk_major, (unsigned)kb->uk_minor);
++         *heap_ctx_va = old.out.gpu_heap_va;
++         *first_chunk_va = old.out.first_chunk_va;
++         return MALI_KBASE_SUCCESS;
++      }
++      if (ret_old != -ENOTTY)
++         ret = ret_old;
++   }
++
++   KB_LOG(kb, "CS_TILER_HEAP_INIT (%u x %u bytes, max %u) failed: %s",
++          info->initial_chunks, info->chunk_size, info->max_chunks,
++          strerror((int)-ret));
++   return kb_result_from_errno((int)-ret, KB_ERRNO_DEVICE_MEMORY);
+ }
+ 
+ void
+diff -ruN a/src/kbase/kbase.h b/src/kbase/kbase.h
+--- a/src/kbase/kbase.h	2026-12-18 05:19:35.296506345 +0000
++++ b/src/kbase/kbase.h	2026-12-18 05:22:36.076173686 +0000
+@@ -299,6 +299,12 @@
+     * allocations go through the plain MEM_ALLOC. Set by the first
+     * allocation that finds out; read and written with relaxed atomics. */
+    bool csf_no_mem_alloc_ex;
++   /* Command stream only: the UK 1.14+ TILER_HEAP_INIT form returned
++    * ENOTTY and the UK 1.13 form succeeded. */
++   bool csf_tiler_heap_1_13;
++   /* Command stream only: the UK 1.18 (40-byte) GROUP_CREATE form returned
++    * ENOTTY and the UK 1.19+ (112-byte) form succeeded. */
++   bool csf_group_create_112;
+    /* SET_FLAGS succeeded: the kernel context exists. */
+    bool context_created;
+    /* mali_kbase_abandon was called. */
+diff -ruN a/src/kbase/uapi.h b/src/kbase/uapi.h
+--- a/src/kbase/uapi.h	2026-12-18 05:19:35.299715699 +0000
++++ b/src/kbase/uapi.h	2026-12-18 05:22:36.076269781 +0000
+@@ -291,6 +291,21 @@
+    } out;
+ };
+ 
++/* UK <= 1.13 form, without the buffer descriptor address. */
++union kb_ioctl_cs_tiler_heap_init_1_13 {
++   struct {
++      uint32_t chunk_size;
++      uint32_t initial_chunks;
++      uint32_t max_chunks;
++      uint16_t target_in_flight;
++      uint16_t group_id;
++   } in;
++   struct {
++      uint64_t gpu_heap_va;
++      uint64_t first_chunk_va;
++   } out;
++};
++
+ struct kb_ioctl_cs_tiler_heap_term {
+    uint64_t gpu_heap_va;
+ };
+@@ -405,6 +420,8 @@
+    _IOW(KB_IOCTL_TYPE, 43, struct kb_ioctl_cs_queue_group_term)
+ #define KB_IOCTL_CS_EVENT_SIGNAL    _IO(KB_IOCTL_TYPE, 44)
+ #define KB_IOCTL_CS_TILER_HEAP_INIT _IOWR(KB_IOCTL_TYPE, 48, union kb_ioctl_cs_tiler_heap_init)
++#define KB_IOCTL_CS_TILER_HEAP_INIT_1_13 \
++   _IOWR(KB_IOCTL_TYPE, 48, union kb_ioctl_cs_tiler_heap_init_1_13)
+ #define KB_IOCTL_CS_TILER_HEAP_TERM _IOW(KB_IOCTL_TYPE, 49, struct kb_ioctl_cs_tiler_heap_term)
+ #define KB_IOCTL_CS_CPU_QUEUE_DUMP  _IOW(KB_IOCTL_TYPE, 53, struct kb_ioctl_cs_cpu_queue_info)
+ #define KB_IOCTL_CS_QUEUE_GROUP_CREATE \
