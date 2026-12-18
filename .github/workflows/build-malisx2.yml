@@ -1,0 +1,116 @@
+name: Compilar malisx2 (Android arm64)
+
+# Se lanza a mano: pestaña Actions > "Compilar malisx2 (Android arm64)" > Run workflow.
+# Pasos tomados del README del proyecto (seccion Building) y de cross/android-aarch64.ini.
+# Si malisx2-tiler-heap-1_13.patch esta en la raiz del repo, se aplica antes de compilar.
+# Se compila sin geometry/tessellation (poly=disabled): hakuX no los necesita y
+# evita construir las herramientas mesa_clc/vtn_bindgen2 (LLVM + SPIRV).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Rama o etiqueta a compilar (vacio = la rama principal)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      NDK_VERSION: "28.2.13676358"
+      BINDGEN_VERSION: "0.71.1"
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Aplicar el parche
+        run: |
+          if [ -f malisx2-tiler-heap-1_13.patch ]; then
+            if ! git apply --ignore-whitespace --verbose malisx2-tiler-heap-1_13.patch; then
+              echo "::error::El parche no aplica sobre esta version. Pasale a Claude el src/kbase/csf.c actual."
+              exit 1
+            fi
+          else
+            echo "::warning::No hay malisx2-tiler-heap-1_13.patch en la raiz: se compila sin el parche."
+          fi
+
+      - name: Fuentes de Mesa (commit fijado en meson.build)
+        run: |
+          MESA_COMMIT=$(grep -E "^mesa_commit *=" meson.build | sed -E "s/.*'([0-9a-f]{40})'.*/\1/")
+          echo "Mesa: $MESA_COMMIT"
+          test -n "$MESA_COMMIT"
+          git init mesa
+          git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git "$MESA_COMMIT"
+          git -C mesa checkout FETCH_HEAD
+
+      - name: Herramientas del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libclang-dev clang bison flex python3-pip python3-mako python3-yaml zip
+          python3 -m pip install --user --break-system-packages "meson>=1.7"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Rust y bindgen
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo install bindgen-cli --version "$BINDGEN_VERSION" --locked
+          bindgen --version
+
+      - name: NDK r28c
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;${NDK_VERSION}"
+          printf "[constants]\nndk = '%s/ndk/%s'\n" "$ANDROID_HOME" "$NDK_VERSION" > ndk-override.ini
+          cat ndk-override.ini
+
+      - name: Configurar y compilar
+        run: |
+          meson setup build-android \
+            --cross-file ndk-override.ini --cross-file cross/android-aarch64.ini \
+            -Dpoly=disabled --buildtype=release
+          ninja -C build-android
+
+      - name: Empaquetar como driver (zip con meta.json)
+        run: |
+          VERSION=$(grep -E "^ *version *: *'" meson.build | head -1 | sed -E "s/.*'([^']+)'.*/\1/")
+          TAG="${VERSION}+tilerfix"
+          mkdir -p out
+          "$ANDROID_HOME/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            -o out/libvulkan_malisx2.so build-android/src/libvulkan_malisx2.so
+          cat > out/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "malisx2 ${TAG} (build propia)",
+            "description": "malisx2 ${VERSION} con respaldo a la forma UK 1.13 de CS_TILER_HEAP_INIT, para kernels MediaTek UK 1.18.",
+            "author": "malisx2",
+            "packageVersion": "${TAG}",
+            "vendor": "malisx2",
+            "driverVersion": "44.1.0",
+            "minApi": 29,
+            "libraryName": "libvulkan_malisx2.so"
+          }
+          EOF
+          cat out/meta.json
+          (cd out && zip -9 "malisx2-${TAG}.zip" libvulkan_malisx2.so meta.json)
+          ls -l out
+          # comprobacion: el parche esta dentro del binario
+          if [ -f malisx2-tiler-heap-1_13.patch ]; then
+            strings out/libvulkan_malisx2.so | grep -c "using the UK 1.13 form" | grep -v '^0$' \
+              || { echo "::error::El parche no esta en el binario"; exit 1; }
+          fi
+
+      - name: Subir el driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: malisx2-driver
+          path: out/malisx2-*.zip
+          if-no-files-found: error
