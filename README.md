@@ -1,52 +1,61 @@
+# MaliSX2: KBase UK 1.18 compatibility fork
 
-# MaliSX2
+Unofficial fork of [bmdhacks/malisx2](https://github.com/bmdhacks/malisx2), an experimental Vulkan driver for ARM Mali GPUs built on Mesa's shared Vulkan runtime that talks to the ARM KBase kernel driver.
 
-Experimental Vulkan driver for ARM Mali GPUs, based on Mesa's shared Vulkan runtime and communicating with the ARM KBase kernel driver.
+This fork adds compatibility for **MediaTek kernels that report KBase UK 1.18** but only implement older forms of some ioctls (for example the Dimensity 8100 / MT6895). Upstream MaliSX2 failed on these kernels at `vkCreateDevice`.
+
+## What this fork adds
+
+| Area | Upstream 0.7.2 | This fork |
+|---|---|---|
+| `MEM_ALLOC_EX` missing in the kernel | Falls back to `MEM_ALLOC` (merged upstream in #114) | Same |
+| `CS_TILER_HEAP_INIT` | UK 1.14+ form only | Falls back to the UK 1.13 form on `ENOTTY` |
+| `CS_QUEUE_GROUP_CREATE` | UK 1.18 (40 bytes) and UK 1.19+ (112 bytes) forms | Also tries the legacy UK 1.6 form (ioctl nr 42, 32 bytes), tries each form in turn and remembers the one the kernel accepts |
+| Second `vkMapMemory` on mapped memory | `VK_ERROR_MEMORY_MAP_FAILED` | Optional patch: returns the same pointer (a tolerance beyond the Vulkan spec) |
+| Geometry and tessellation shaders | Enabled in official packs | Optional build flag in the workflow (`poly`) |
+
+Each form that fails is logged with its error, so an unsupported kernel shows exactly which ioctl it rejected.
+
+## Tested
+
+| | |
+|---|---|
+| Device | POCO X4 GT (22041216G) |
+| SoC / GPU | MediaTek Dimensity 8100 (MT6895Z), Mali-G610 MC6 (Valhall v10) |
+| Software | Android 14, HyperOS 2.0.3.0, kernel 5.10.209-android12-9 |
+| Kernel interface | CSF, UK 1.18 |
+
+- Vulkan device creation succeeds and Xbox games run in hakuX / BoxForever.
+- FauxVkTest: all 70 checks pass.
+- Not tested on any other device or kernel. Performance has not been compared against the stock driver yet.
 
 ## Supported GPUs
 
-| Architecture | Support |
-|---|---|
-| Bifrost v7 | Supported |
-| Valhall v9 | Supported |
-| Valhall v10 | Supported |
-| v11 / v12 | Supported |
+The table is upstream's. This fork has only been tested on Valhall v10.
 
-## KBase UK 1.18 Compatibility
-
-Experimental compatibility work for MediaTek kernels reporting UK 1.18.
-
-| Feature | Status |
-|---|---|
-| `MEM_ALLOC_EX` | Fallback to `MEM_ALLOC` |
-| `CS_TILER_HEAP_INIT` | UK 1.13 fallback |
-| `CS_QUEUE_GROUP_CREATE` | Legacy UK 1.6 fallback (32 bytes, ioctl nr 42) |
-
-Tested on POCO X4 GT (Dimensity 8100, Mali-G610 MC6).
-
-**Result:** Vulkan device initialization and game execution successfully tested with the experimental v3 compatibility patch.
-
-## Compatibility Testing
-
-Tested with FauxVkTest.
-
-- Most compatibility checks pass.
-- `compat.nested_map` currently fails because repeated `vkMapMemory` calls on an already mapped allocation return `VK_ERROR_MEMORY_MAP_FAILED`.
-
-This behavior is under investigation. The test checks additional compatibility behavior beyond Vulkan's standard requirements.
+| Architecture | Upstream support | Tested in this fork |
+|---|---|---|
+| Bifrost v7 | Yes | No |
+| Valhall v9 | Yes | No |
+| Valhall v10 | Yes | Yes (Mali-G610 MC6) |
+| v11 / v12 | Yes | No |
 
 ## Building
 
-Android ARM64 build using:
+Built with GitHub Actions (see `.github/workflows`). The workflow uses Android NDK 28.2.13676358, Rust stable, bindgen 0.71.1, Meson 1.7+ and Ninja.
 
-- Android NDK 28.2.13676358
-- Rust stable
-- Bindgen 0.71.1
-- Meson 1.7+
-- Ninja
+- `malisx2-uk118-compat-v3.patch`: the UK 1.18 compatibility changes (required).
+- `malisx2-nested-map.patch`: the nested `vkMapMemory` tolerance (optional).
+- Run the workflow with `poly` checked to also build geometry and tessellation support (builds Mesa's `mesa_clc` and `vtn_bindgen2` first).
 
-The experimental UK 1.18 compatibility patch is applied through GitHub Actions.
+## Installing
+
+Download the zip from Releases and add it as a custom driver in an app that supports adrenotools-style packages (for example hakuX / BoxForever: Settings → GPU driver → Add a driver).
 
 ## Notes
 
-This is an experimental driver. Compatibility, performance and stability may vary depending on the GPU, kernel implementation and Android device.
+This is an experimental driver. Behavior and performance may vary with the GPU, the kernel and the device. The UK 1.18 changes were written with AI assistance and verified on one device. Other MediaTek kernels may differ.
+
+## Credits and license
+
+MaliSX2 by bmdhacks and ARMSX2 contributors. The `MEM_ALLOC` fallback was contributed upstream by AgustinLaguna (#114). Released under the same MIT license as upstream.
