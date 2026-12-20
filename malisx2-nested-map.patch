@@ -1,0 +1,24 @@
+diff -ruN a/src/vk/mali_device_memory.c b/src/vk/mali_device_memory.c
+--- a/src/vk/mali_device_memory.c	2026-12-17 21:31:59.739155880 +0000
++++ b/src/vk/mali_device_memory.c	2026-12-19 06:47:36.508954269 +0000
+@@ -402,8 +402,19 @@
+    }
+    if (!(mem->props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "memory is not host-visible");
+-   if (mem->map)
++   if (mem->map) {
++      /* Vulkan forbids mapping memory that is already mapped, but the CPU
++       * mapping exists from allocation on, so a second map of the same
++       * address can be answered with the same pointer. Layers that map one
++       * memory twice rely on it. Any other offset stays an error. */
++      const uint8_t *cur = mem->dmabuf_fd >= 0 ? (const uint8_t *)mem->dmabuf_map
++                                               : (const uint8_t *)mem->bo.cpu;
++      if (cur && cur + pMemoryMapInfo->offset == (const uint8_t *)mem->map) {
++         *ppData = mem->map;
++         return VK_SUCCESS;
++      }
+       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "memory is already mapped");
++   }
+ 
+    const uint64_t offset = pMemoryMapInfo->offset;
+    const uint64_t size = vk_device_memory_range(&mem->vk, offset, pMemoryMapInfo->size);
