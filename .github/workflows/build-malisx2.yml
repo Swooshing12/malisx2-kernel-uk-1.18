@@ -1,5 +1,5 @@
 
-name: Build MaliSX2 Android arm64 (UK 1.18 compatibility v3)
+name: Build MaliSX2 Android arm64 (UK 1.18 compatibility v5)
 
 on:
   workflow_dispatch:
@@ -8,6 +8,11 @@ on:
         description: "Git ref to build (branch, tag, or commit; blank = default branch)"
         required: false
         type: string
+      poly:
+        description: "Enable geometry and tessellation shaders (builds Mesa's mesa_clc and vtn_bindgen2 first; slower)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -125,6 +130,17 @@ jobs:
 
           echo "UK 1.18 compatibility patch v3 applied successfully."
 
+          # Optional patches, applied only if the file is in the repo root.
+          for OPT in malisx2-nested-map.patch; do
+            if [ -f "$OPT" ]; then
+              git apply --check "$OPT"
+              git apply "$OPT"
+              echo "Optional patch applied: $OPT"
+            else
+              echo "Optional patch not present (skipped): $OPT"
+            fi
+          done
+
       - name: Fetch pinned Mesa sources
         run: |
           set -euo pipefail
@@ -144,6 +160,38 @@ jobs:
             "$MESA_COMMIT"
 
           git -C mesa checkout --detach FETCH_HEAD
+
+      - name: Build Mesa host tools (geometry and tessellation)
+        if: ${{ inputs.poly }}
+        run: |
+          set -euo pipefail
+
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libclang-18-dev libclang-cpp18-dev libllvmspirvlib-18-dev \
+            clang-18 spirv-tools spirv-headers zlib1g-dev libzstd-dev libexpat1-dev \
+            libelf-dev python3-ply python3-packaging pkg-config
+
+          # The runner has several LLVM versions; Mesa's host tools use 18.
+          export LLVM_CONFIG=/usr/bin/llvm-config-18
+
+          HOST_BUILD="$RUNNER_TEMP/mesa-host-build"
+          HOST_PREFIX="$RUNNER_TEMP/mesa-host-install"
+
+          # Mesa's own recipe for the two host tools libpoly needs.
+          meson setup "$HOST_BUILD" mesa \
+            -Dprefix="$HOST_PREFIX" --buildtype=release \
+            -Dmesa-clc=enabled -Dinstall-mesa-clc=true -Dllvm=enabled \
+            -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \
+            -Dglx=disabled -Dgbm=disabled -Degl=disabled \
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+            -Dvulkan-layers= -Dvideo-codecs= -Dtools= \
+            -Dlibunwind=disabled -Dzstd=enabled
+
+          ninja -C "$HOST_BUILD" -j"$(nproc)" install
+
+          test -x "$HOST_PREFIX/bin/mesa_clc"
+          test -x "$HOST_PREFIX/bin/vtn_bindgen2"
+          echo "$HOST_PREFIX/bin" >> "$GITHUB_PATH"
 
       - name: Configure Android cross build
         run: |
@@ -168,9 +216,17 @@ jobs:
             exit 1
           fi
 
+          if [ "${{ inputs.poly }}" = "true" ]; then
+            POLY_OPT=enabled
+            echo "POLY_SUFFIX=-poly" >> "$GITHUB_ENV"
+          else
+            POLY_OPT=disabled
+            echo "POLY_SUFFIX=" >> "$GITHUB_ENV"
+          fi
+
           meson setup build-android \
             --cross-file "$CI_CROSS_FILE" \
-            -Dpoly=disabled \
+            -Dpoly="$POLY_OPT" \
             --buildtype=release
 
       - name: Compile MaliSX2
@@ -210,11 +266,11 @@ jobs:
           {
             "schemaVersion": 1,
             "name": "MaliSX2",
-            "description": "Mali Vulkan driver with UK 1.18 compatibility (v3: tiler heap and queue group create fallbacks)",
+            "description": "Mali Vulkan driver with UK 1.18 compatibility (tiler heap and queue group create fallbacks, optional nested map, optional geometry/tessellation)",
             "author": "MaliSX2 contributors",
             "vendor": "Mesa",
             "driverVersion": "$VERSION",
-            "packageVersion": "${VERSION}-uk118-v3",
+            "packageVersion": "${VERSION}-uk118-v5${POLY_SUFFIX}",
             "minApi": 29,
             "libraryName": "libvulkan_malisx2.so"
           }
@@ -224,13 +280,13 @@ jobs:
           # Its root contains only the manifest and shared library.
           (
             cd out
-            zip -9 ../malisx2-android-arm64-uk118-v3.zip \
+            zip -9 ../malisx2-android-arm64-uk118-v5.zip \
               libvulkan_malisx2.so \
               meta.json
           )
 
           # Verify the inner ZIP structure.
-          unzip -Z1 malisx2-android-arm64-uk118-v3.zip \
+          unzip -Z1 malisx2-android-arm64-uk118-v5.zip \
             | sort > zip-contents.txt
 
           printf '%s\n' \
@@ -245,7 +301,7 @@ jobs:
           import json
           import zipfile
 
-          package = "malisx2-android-arm64-uk118-v3.zip"
+          package = "malisx2-android-arm64-uk118-v5.zip"
 
           with zipfile.ZipFile(package) as z:
               names = sorted(z.namelist())
@@ -287,26 +343,26 @@ jobs:
           mkdir -p release
 
           # The outer ZIP contains ONLY the installable driver ZIP.
-          cp malisx2-android-arm64-uk118-v3.zip release/
+          cp malisx2-android-arm64-uk118-v5.zip release/
 
           (
             cd release
-            zip -9 ../malisx2-android-arm64-uk118-v3-download.zip \
-              malisx2-android-arm64-uk118-v3.zip
+            zip -9 ../malisx2-android-arm64-uk118-v5-download.zip \
+              malisx2-android-arm64-uk118-v5.zip
           )
 
           # Verify the outer ZIP contains exactly one file.
-          unzip -Z1 malisx2-android-arm64-uk118-v3-download.zip \
-            | grep -Fx "malisx2-android-arm64-uk118-v3.zip"
+          unzip -Z1 malisx2-android-arm64-uk118-v5-download.zip \
+            | grep -Fx "malisx2-android-arm64-uk118-v5.zip"
 
-          test "$(unzip -Z1 malisx2-android-arm64-uk118-v3-download.zip | wc -l)" -eq 1
+          test "$(unzip -Z1 malisx2-android-arm64-uk118-v5-download.zip | wc -l)" -eq 1
 
           echo "Outer download package validation successful."
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
-          name: malisx2-android-arm64-uk118-v3
-          path: malisx2-android-arm64-uk118-v3-download.zip
+          name: malisx2-android-arm64-uk118-v5
+          path: malisx2-android-arm64-uk118-v5-download.zip
           if-no-files-found: error
           retention-days: 14
