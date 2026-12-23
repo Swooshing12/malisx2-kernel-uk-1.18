@@ -1,0 +1,57 @@
+diff -ruN a/src/vk/mali_cmd_state.h b/src/vk/mali_cmd_state.h
+--- a/src/vk/mali_cmd_state.h	2026-12-22 07:24:04.402868727 +0000
++++ b/src/vk/mali_cmd_state.h	2026-12-22 07:24:20.223914635 +0000
+@@ -1317,12 +1317,51 @@
+  * dropped before it touches any state, so the dirty bits and staging
+  * registers are as they were for the next draw. (v7 keeps the Vertex job
+  * and drops the Tiler job instead, mali_jm_cmd_draw_v7.c.) */
++#if PAN_ARCH >= 10
++/* Whether this pass's viewport and scissor leave no area to draw in: they
++ * do not overlap, or the scissor has no width or no height. The scissor box
++ * (mali_gfx_scissor_rect) cannot say so: its bounds are inclusive and the
++ * hardware wants max >= min (as in panvk), so a viewport that ends where the
++ * scissor starts, or a scissor without area, comes out as a box one pixel
++ * wide and draws that column. The test is on the float rectangles, so a
++ * viewport narrower than a pixel that sits inside the scissor still draws. */
++static inline bool
++mali_gfx_scissor_empty(const struct mali_cmd_buffer *cmd)
++{
++   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   const uint32_t pass = cmd->gfx.draw.vp_pass;
++   const VkViewport *vp = &dyn->vp.viewports[pass];
++   const VkRect2D *sc = &dyn->vp.scissors[pass];
++
++   if (sc->extent.width == 0 || sc->extent.height == 0)
++      return true;
++
++   const float vx0 = MIN2(vp->x, vp->x + vp->width);
++   const float vx1 = MAX2(vp->x, vp->x + vp->width);
++   const float vy0 = MIN2(vp->y, vp->y + vp->height);
++   const float vy1 = MAX2(vp->y, vp->y + vp->height);
++   const float sx0 = (float)sc->offset.x;
++   const float sy0 = (float)sc->offset.y;
++   const float sx1 = sx0 + (float)sc->extent.width;
++   const float sy1 = sy0 + (float)sc->extent.height;
++   return sx1 <= vx0 || vx1 <= sx0 || sy1 <= vy0 || vy1 <= sy0;
++}
++#endif
++
+ static inline bool
+ mali_gfx_discards(const struct mali_cmd_buffer *cmd)
+ {
+    const struct mali_gfx_bind *bd = &cmd->gfx.draw.pipeline->bind;
+-   return unlikely(bd->discard) ||
+-          unlikely(bd->dynamic && cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable);
++   if (unlikely(bd->discard) ||
++       unlikely(bd->dynamic && cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable))
++      return true;
++#if PAN_ARCH >= 10
++   /* Nothing to draw in: dropped like a discarded draw, rather than drawn
++    * into a one-pixel box. */
++   return unlikely(mali_gfx_scissor_empty(cmd));
++#else
++   return false;
++#endif
+ }
+ 
+ /* Dynamic states this driver reads at draw time, per dirty group. */
